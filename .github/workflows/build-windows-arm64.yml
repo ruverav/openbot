@@ -1,0 +1,130 @@
+name: Build Windows ARM64
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream tag, for example v0.86.0
+        required: true
+      publish:
+        description: Create a prerelease in this fork
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-11-arm
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out the ARM64 branch
+        uses: actions/checkout@v4
+        with:
+          ref: feat/windows-arm64
+          fetch-depth: 2
+
+      - name: Install Bun
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "bun.zip"
+          Invoke-WebRequest -Uri "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-windows-aarch64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP "bun") -Force
+          $bun = Get-ChildItem (Join-Path $env:RUNNER_TEMP "bun") -Recurse -Filter bun.exe | Select-Object -First 1
+          $bun.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $bun.FullName --version
+
+      - name: Apply the ARM64 patch to the tag
+        id: prepare
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          $patch = Join-Path $env:RUNNER_TEMP "windows-arm64.patch"
+          git diff HEAD^ HEAD > $patch
+          git remote add upstream https://github.com/nightly-labs/openbot.git
+          git fetch --depth 1 upstream "refs/tags/${tag}:refs/tags/${tag}"
+          git checkout -B "build/$tag" $tag
+          git apply --3way $patch
+          if ($LASTEXITCODE -ne 0) { throw "The ARM64 patch does not apply to $tag." }
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Install dependencies
+        shell: pwsh
+        run: bun install --frozen-lockfile
+
+      - name: Prepare native runtimes
+        shell: pwsh
+        run: |
+          bun run voice:prepare-runtime:arm64
+          bun scripts/install-cua-driver.ts win32 arm64
+
+      - name: Build
+        shell: pwsh
+        run: |
+          bun run build
+          $env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
+          bunx electron-builder --win nsis --arm64 --publish never
+
+      - name: Verify
+        id: verify
+        shell: pwsh
+        run: |
+          function Get-Machine([string] $path) {
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $offset = [BitConverter]::ToInt32($bytes, 0x3c)
+            return [BitConverter]::ToUInt16($bytes, $offset + 4)
+          }
+          $exe = Join-Path $PWD "dist\win-arm64-unpacked\OpenBot.exe"
+          if ((Get-Machine $exe) -ne 0xaa64) { throw "OpenBot.exe is not ARM64." }
+          $root = Join-Path $PWD "dist\win-arm64-unpacked\resources"
+          foreach ($relative in @(
+            "app.asar.unpacked\node_modules\@lydell\node-pty-win32-arm64\conpty.node",
+            "app.asar.unpacked\node_modules\@koromix\koffi-win32-arm64\win32_arm64\koffi.node",
+            "app.asar.unpacked\node_modules\@indutny\simple-windows-notifications\prebuilds\win32-arm64\@indutny+simple-windows-notifications.node",
+            "voice\runtime\sherpa-onnx.node",
+            "cua-driver\win32\arm64\cua-driver.exe"
+          )) {
+            $path = Join-Path $root $relative
+            if ((Get-Machine $path) -ne 0xaa64) { throw "$relative is not ARM64." }
+          }
+          $installer = Join-Path $PWD "dist\OpenBot-${{ steps.prepare.outputs.version }}-arm64.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLower()
+          "$hash  $(Split-Path $installer -Leaf)" | Set-Content -Encoding ascii (Join-Path $PWD "dist\SHA256SUMS-arm64.txt")
+          "installer=$installer" >> $env:GITHUB_OUTPUT
+          "hash=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenBot-${{ steps.prepare.outputs.version }}-arm64
+          path: |
+            dist/OpenBot-${{ steps.prepare.outputs.version }}-arm64.exe
+            dist/SHA256SUMS-arm64.txt
+          if-no-files-found: error
+
+      - name: Publish a prerelease
+        if: ${{ inputs.publish }}
+        shell: pwsh
+        run: |
+          $version = "${{ steps.prepare.outputs.version }}"
+          $tag = "${{ steps.prepare.outputs.tag }}"
+          $release = "windows-arm64-$version-test.1"
+          gh release view $release --repo $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "Release $release already exists." }
+          $notes = @"
+          Unsigned Windows ARM64 test build for OpenBot $version.
+
+          Built from $tag plus the Windows ARM64 patch.
+
+          SHA-256: ${{ steps.verify.outputs.hash }}
+          "@
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $notes | Set-Content -Encoding utf8 $notesPath
+          git push origin "HEAD:refs/heads/build/$tag"
+          $checksums = Join-Path $PWD "dist\SHA256SUMS-arm64.txt"
+          gh release create $release --repo $env:GITHUB_REPOSITORY --target "build/$tag" --title "OpenBot $version Windows ARM64 (unsigned test build)" --notes-file $notesPath --prerelease --latest=false ${{ steps.verify.outputs.installer }} $checksums
