@@ -303,6 +303,14 @@
         "files": {
           "cua-driver.exe": "4b90fd6bd42090d3fe168d0f9831f43144c51302d6c60ddf6b0054be649f9d57"
         }
+      },
+      "win32-arm64": {
+        "asset": "cua-driver-rs-0.87.0-windows-arm64-binary.zip",
+        "assetSha256": "eb7b1fbc833bce6b3f945f1b87991db46761fc86867047ee725ef019e38ffcad",
+        "downloadBytes": 25421300,
+        "files": {
+          "cua-driver.exe": "186b563a94a6f1522f86ee9c6909d41dc08c6b9fcdb1bd75d29ed48029031754"
+        }
       }
     }
   },
